@@ -1,7 +1,7 @@
 import React, { useState, useRef, useCallback } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
-import { Upload, Image as ImageIcon, X, Download, Layers, Loader2, Archive, Trash2 } from "lucide-react";
+import { Upload, Image as ImageIcon, X, Download, Layers, Loader2, Archive, Trash2, AlertTriangle, ChevronDown, ChevronUp } from "lucide-react";
 import JSZip from "jszip";
 import { toast } from "@/hooks/use-toast";
 
@@ -18,11 +18,19 @@ interface ProcessedImage {
   previewUrl: string;
 }
 
+interface ProcessingError {
+  message: string;
+  stack?: string;
+  context?: string;
+}
+
 export default function Home() {
   const [baseImages, setBaseImages] = useState<BaseImage[]>([]);
   const [overlay, setOverlay] = useState<{ file: File; previewUrl: string } | null>(null);
   const [processedImages, setProcessedImages] = useState<ProcessedImage[]>([]);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [processingError, setProcessingError] = useState<ProcessingError | null>(null);
+  const [errorExpanded, setErrorExpanded] = useState(true);
 
   const baseInputRef = useRef<HTMLInputElement>(null);
   const overlayInputRef = useRef<HTMLInputElement>(null);
@@ -72,57 +80,97 @@ export default function Home() {
     }
   };
 
-  const loadImage = (src: string): Promise<HTMLImageElement> => {
+  const loadImage = (src: string, label: string): Promise<HTMLImageElement> => {
     return new Promise((resolve, reject) => {
       const img = new Image();
       img.onload = () => resolve(img);
-      img.onerror = reject;
+      img.onerror = (_event) => {
+        reject(new Error(`Failed to load ${label}. The file may be corrupt or an unsupported format.`));
+      };
       img.src = src;
     });
   };
 
+  const toError = (err: unknown, fallback: string): Error => {
+    if (err instanceof Error) return err;
+    if (typeof err === "string") return new Error(err);
+    try {
+      return new Error(JSON.stringify(err));
+    } catch {
+      return new Error(fallback);
+    }
+  };
+
   const processImages = async () => {
     if (baseImages.length === 0 || !overlay) return;
-    
+
     setIsProcessing(true);
     setProcessedImages([]);
+    setProcessingError(null);
 
     try {
-      const overlayImg = await loadImage(overlay.previewUrl);
+      const overlayImg = await loadImage(overlay.previewUrl, `overlay PNG "${overlay.file.name}"`);
+      if (overlayImg.width === 0 || overlayImg.height === 0) {
+        throw new Error(`Overlay image "${overlay.file.name}" reported 0×0 dimensions — the file may be empty or corrupt.`);
+      }
+
       const newProcessedImages: ProcessedImage[] = [];
 
       for (const base of baseImages) {
-        const baseImg = await loadImage(base.previewUrl);
+        let baseImg: HTMLImageElement;
+        try {
+          baseImg = await loadImage(base.previewUrl, `base image "${base.file.name}"`);
+        } catch (loadErr) {
+          throw Object.assign(toError(loadErr, "Image load failed"), {
+            context: `Loading base image: ${base.file.name}`,
+          });
+        }
+
+        if (baseImg.width === 0 || baseImg.height === 0) {
+          throw new Error(`Base image "${base.file.name}" reported 0×0 dimensions — the file may be empty or corrupt.`);
+        }
+
         const canvas = document.createElement("canvas");
         canvas.width = baseImg.width;
         canvas.height = baseImg.height;
         const ctx = canvas.getContext("2d");
-        
-        if (!ctx) throw new Error("Could not get canvas context");
 
-        // Draw base image
+        if (!ctx) {
+          throw new Error(
+            "Could not get a 2D canvas rendering context. This may happen if hardware acceleration is disabled or the browser has run out of GPU memory."
+          );
+        }
+
         ctx.drawImage(baseImg, 0, 0);
-        
-        // Draw overlay scaled to base image dimensions
         ctx.drawImage(overlayImg, 0, 0, baseImg.width, baseImg.height);
 
-        const blob = await new Promise<Blob>((resolve, reject) => {
-          canvas.toBlob(b => b ? resolve(b) : reject(new Error("Canvas toBlob failed")), "image/png");
+        const blob = await new Promise<Blob>((res, rej) => {
+          canvas.toBlob(
+            (b) => b ? res(b) : rej(new Error(`canvas.toBlob() returned null for "${base.file.name}". The canvas may be too large or tainted by a cross-origin resource.`)),
+            "image/png"
+          );
         });
 
         newProcessedImages.push({
           id: base.id,
           originalName: base.file.name,
           blob,
-          previewUrl: URL.createObjectURL(blob)
+          previewUrl: URL.createObjectURL(blob),
         });
       }
 
       setProcessedImages(newProcessedImages);
-      toast({ title: "Success", description: `Processed ${newProcessedImages.length} images.` });
+      toast({ title: "Done", description: `Processed ${newProcessedImages.length} image${newProcessedImages.length !== 1 ? "s" : ""}.` });
     } catch (err) {
-      console.error(err);
-      toast({ title: "Processing Error", description: "Failed to apply overlay.", variant: "destructive" });
+      const error = toError(err, "Unknown error during processing");
+      const context = (err as { context?: string }).context;
+      console.error("[overlay-tool] Processing failed:", error);
+      setProcessingError({
+        message: error.message,
+        stack: error.stack,
+        context,
+      });
+      setErrorExpanded(true);
     } finally {
       setIsProcessing(false);
     }
@@ -284,7 +332,7 @@ export default function Home() {
           </section>
 
           {/* Action */}
-          <section className="mt-4">
+          <section className="mt-4 flex flex-col gap-3">
             <Button 
               size="lg" 
               className="w-full text-lg font-medium shadow-[0_0_20px_rgba(var(--primary),0.3)] hover:shadow-[0_0_30px_rgba(var(--primary),0.5)] transition-shadow"
@@ -300,6 +348,41 @@ export default function Home() {
                 "Apply Overlay"
               )}
             </Button>
+
+            {processingError && (
+              <div className="rounded-lg border border-destructive/50 bg-destructive/10 overflow-hidden">
+                <button
+                  className="w-full flex items-center gap-2 px-4 py-3 text-left hover:bg-destructive/10 transition-colors"
+                  onClick={() => setErrorExpanded(e => !e)}
+                >
+                  <AlertTriangle className="w-4 h-4 text-destructive shrink-0" />
+                  <span className="text-sm font-medium text-destructive flex-1">Processing failed</span>
+                  {errorExpanded ? <ChevronUp className="w-4 h-4 text-destructive/70" /> : <ChevronDown className="w-4 h-4 text-destructive/70" />}
+                </button>
+                {errorExpanded && (
+                  <div className="px-4 pb-4 flex flex-col gap-2 border-t border-destructive/20">
+                    {processingError.context && (
+                      <p className="text-xs text-destructive/80 mt-3 font-mono">
+                        <span className="font-semibold">Where: </span>{processingError.context}
+                      </p>
+                    )}
+                    <p className="text-xs text-destructive font-mono break-words leading-relaxed mt-1">
+                      <span className="font-semibold">Error: </span>{processingError.message}
+                    </p>
+                    {processingError.stack && (
+                      <details className="mt-1">
+                        <summary className="text-xs text-destructive/60 cursor-pointer hover:text-destructive/80 select-none">
+                          Stack trace
+                        </summary>
+                        <pre className="mt-2 text-[10px] text-destructive/70 font-mono overflow-x-auto whitespace-pre-wrap break-all leading-relaxed bg-black/20 rounded p-2">
+                          {processingError.stack}
+                        </pre>
+                      </details>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </section>
 
         </div>
